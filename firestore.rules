@@ -1,0 +1,186 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function active() { return signedIn() && me().active == true; }
+    function isAdmin() { return active() && me().role == 'admin'; }
+    function isStaff() { return active() && me().role in ['admin', 'accountant']; }
+    function isAccountant() { return active() && me().role == 'accountant'; }
+    function ownAgent(agentId) { return active() && me().role == 'agent' && me().agentId == agentId; }
+    function may(permission) { return me().permissions[permission] == true; }
+    function canSee() { return isStaff() || ownAgent(resource.data.agentId); }
+    // a missing document may be looked up by any active user (needed before creating it)
+    function canGet() { return active() && (resource == null || canSee()); }
+    function boundedList() { return request.query.limit <= 1000; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function stamped() { return request.resource.data.createdBy == request.auth.uid && request.resource.data.createdAt == request.time; }
+    function balanceKeys() { return ['balancePaise', 'holdPaise', 'pendingInPaise', 'collectedPaise', 'nextDueDate', 'updatedAt']; }
+    function loanKeys() { return ['paidPaise', 'pendingPaise', 'outstandingPaise', 'status', 'nextDueDate', 'updatedAt']; }
+
+    // ---------- transactions ----------
+    function staffCreate() { return isStaff() && stamped() && request.resource.data.amountPaise is int; }
+    function agentCreate() {
+      let d = request.resource.data;
+      return ownAgent(d.agentId) && stamped()
+        && d.amountPaise is int && d.amountPaise > 0
+        && d.reversalOf == '' && d.reversed == false;
+    }
+    function ownAccount() { return getAfter(/databases/$(database)/documents/accounts/$(request.resource.data.accountId)).data.agentId == me().agentId; }
+    function cashOrPendingNeft() {
+      let d = request.resource.data;
+      return (d.paymentMode == 'CASH' && d.status == 'successful') || (d.paymentMode == 'NEFT' && d.status == 'pending');
+    }
+    // amount, date, owner and receipt never change; final statuses stay final; a reversal flag cannot be cleared
+    function staffUpdate() {
+      return isStaff()
+        && !changed().hasAny(['amountPaise', 'date', 'agentId', 'accountId', 'receiptNo', 'createdBy', 'createdAt', 'reversalOf', 'paymentMode'])
+        && (resource.data.status in ['pending', 'processing'] || request.resource.data.status == resource.data.status)
+        && (resource.data.reversed == false || request.resource.data.reversed == true);
+    }
+    function agentNote() {
+      return ownAgent(resource.data.agentId) && resource.data.createdBy == request.auth.uid
+        && changed().hasOnly(['remarks', 'bankName', 'reference', 'updatedAt']);
+    }
+
+    match /dailyCollections/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && ownAccount() && cashOrPendingNeft());
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /rdCollections/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && ownAccount() && cashOrPendingNeft());
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /pigmiRepayments/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && ownAccount() && cashOrPendingNeft());
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /fdTransactions/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && may('fd') && ownAccount() && cashOrPendingNeft());
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /cashWithdrawals/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && may('cashWithdrawal') && ownAccount()
+        && request.resource.data.paymentMode == 'CASH' && request.resource.data.status == 'successful');
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /neftWithdrawals/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && may('neftWithdrawal') && ownAccount()
+        && request.resource.data.paymentMode == 'NEFT' && request.resource.data.status == 'pending');
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /bankDeposits/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate() || (agentCreate() && request.resource.data.status == 'pending'
+        && request.resource.data.paymentMode in ['CASH', 'BANK']);
+      allow update: if staffUpdate() || agentNote();
+    }
+    match /loanDisbursements/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if staffCreate();
+      allow update: if staffUpdate();
+    }
+
+    // ---------- master data and balances ----------
+    match /users/{uid} {
+      allow get: if signedIn() && (request.auth.uid == uid || isAdmin());
+      allow list: if isAdmin() && boundedList();
+      allow create, update: if isAdmin();
+    }
+    match /agents/{id} {
+      allow get: if isStaff() || ownAgent(id);
+      allow list: if isStaff();
+      allow create, update: if isAdmin();
+    }
+    match /customers/{id} {
+      allow get: if canGet(); allow list: if canSee();
+      allow create, update: if isAdmin();
+    }
+    match /accounts/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if isAdmin() || (ownAgent(request.resource.data.agentId) && may('fd') && request.resource.data.type == 'FD');
+      allow update: if isAdmin()
+        || ((isAccountant() || ownAgent(resource.data.agentId)) && changed().hasOnly(balanceKeys()) && request.resource.data.balancePaise >= 0);
+    }
+    match /pigmiLoans/{id} {
+      allow get: if canGet(); allow list: if canSee();
+      allow create: if isAdmin();
+      allow update: if isAdmin()
+        || (isAccountant() && changed().hasOnly(loanKeys().concat(['disbursementDate', 'disbursementMode'])))
+        || (ownAgent(resource.data.agentId) && changed().hasOnly(loanKeys())
+          && resource.data.status == 'ACTIVE' && request.resource.data.status in ['ACTIVE', 'CLOSED']
+          && request.resource.data.paidPaise >= 0 && request.resource.data.paidPaise <= resource.data.totalPaise);
+    }
+    match /fdAccounts/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if isAdmin() || (ownAgent(request.resource.data.agentId) && may('fd'));
+      allow update: if isAdmin() || (isAccountant() && changed().hasOnly(['status', 'maturedOn', 'updatedAt']));
+    }
+    match /calcRules/{id} {
+      allow read: if active();
+      allow create: if isAdmin();
+      allow update: if isAdmin() && changed().hasOnly(['active', 'updatedAt']);
+    }
+
+    // ---------- cash book ----------
+    match /dailyStats/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create, update: if isStaff() || (ownAgent(request.resource.data.agentId)
+        && id == request.resource.data.date + '_' + request.resource.data.agentId);
+    }
+    match /cashClosings/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if isStaff() || (ownAgent(request.resource.data.agentId) && request.resource.data.status == 'OPEN'
+        && exists(/databases/$(database)/documents/agentCash/$(request.resource.data.agentId)));
+      allow update: if resource.data.status != 'VERIFIED' && (isStaff()
+        || (ownAgent(resource.data.agentId) && resource.data.status == 'OPEN'
+          && request.resource.data.status in ['OPEN', 'SUBMITTED']
+          && !changed().hasAny(['openingPaise', 'agentId', 'date'])));
+    }
+    match /agentCash/{agentId} {
+      allow get: if isStaff() || ownAgent(agentId);
+      allow create: if isStaff();
+      allow update: if isStaff() || (ownAgent(agentId) && request.resource.data.latestDate > resource.data.latestDate);
+    }
+    match /cashAdjustments/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if isStaff() && stamped();
+    }
+
+    // ---------- append-only records and bookkeeping (no update, no delete) ----------
+    match /receipts/{id} {
+      allow get: if canGet(); allow list: if canSee() && boundedList();
+      allow create: if isStaff() || ownAgent(request.resource.data.agentId);
+    }
+    match /ledger/{id} {
+      allow read: if isStaff();
+      allow create: if active() && request.resource.data.createdBy == request.auth.uid
+        && (isStaff() || ownAgent(request.resource.data.agentId));
+    }
+    match /auditLogs/{id} {
+      allow read: if isStaff();
+      allow create: if active() && request.resource.data.by == request.auth.uid && request.resource.data.at == request.time;
+    }
+    match /idempotency/{id} {
+      allow get, create: if active() && id.matches(request.auth.uid + '_.*');
+    }
+    match /counters/{id} {
+      function mine() { return isStaff() || id.matches('(DC|RD|FD|PR|CW|NW|BD)_[0-9]{4}_' + me().agentId); }
+      allow get: if active();
+      allow create: if active() && mine() && request.resource.data.value == 1;
+      allow update: if active() && mine() && request.resource.data.value == resource.data.value + 1;
+    }
+    match /uniques/{id} {
+      allow get: if active();
+      allow create: if active();
+      allow update, delete: if isStaff();
+    }
+    // anything not listed is denied; financial records can never be deleted
+  }
+}
